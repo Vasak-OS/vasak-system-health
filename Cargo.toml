@@ -21,6 +21,7 @@ serde = { version = "1", features = ["derive"] }
 # running».
 zbus = { version = "5", features = ["tokio"] }
 tokio = { version = "1", features = ["full"] }
-# `chrono` (con el rasgo `serde`) entra en PR #1, que es cuando se usa para
-# formatear los timestamps de los coredumps. El toolchain avisa de una dependencia
-# del workspace sin uso, así que se agrega recién cuando algún miembro la consuma.
+# Para parsear la salida JSON de `journalctl` (los coredumps) sin enlazar
+# libsystemd. Los timestamps viajan crudos (`realtime_us`), así que `chrono` no
+# hace falta: formatear la fecha es cosa de quien consulta el servicio.
+serde_json = "1"
