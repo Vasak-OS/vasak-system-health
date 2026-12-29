@@ -196,4 +196,113 @@ mod tests {
         service.summary().await.unwrap();
         assert_eq!(*fake.llamadas.lock().unwrap(), vec![50]);
     }
+
+    /// Fuente de unidades que siempre falla con un mensaje reconocible.
+    struct UnitsRota;
+
+    impl FailedUnitsSource for UnitsRota {
+        fn failed_units(&self) -> Result<Vec<FailedUnit>, SourceError> {
+            Err(SourceError::new("systemd no responde"))
+        }
+    }
+
+    /// Fuente de crashes que siempre falla con un mensaje reconocible.
+    struct CrashesRota;
+
+    impl CrashSource for CrashesRota {
+        fn recent_crashes(&self, _max: u32) -> Result<Vec<Crash>, SourceError> {
+            Err(SourceError::new("journalctl falló"))
+        }
+    }
+
+    /// Fuentes que entran en pánico: `spawn_blocking` termina en `JoinError`.
+    struct UnitsPanico;
+
+    impl FailedUnitsSource for UnitsPanico {
+        fn failed_units(&self) -> Result<Vec<FailedUnit>, SourceError> {
+            panic!("pánico simulado en la fuente de unidades");
+        }
+    }
+
+    struct CrashesPanico;
+
+    impl CrashSource for CrashesPanico {
+        fn recent_crashes(&self, _max: u32) -> Result<Vec<Crash>, SourceError> {
+            panic!("pánico simulado en la fuente de crashes");
+        }
+    }
+
+    fn con(
+        units: Arc<dyn FailedUnitsSource>,
+        crashes: Arc<dyn CrashSource>,
+    ) -> SystemHealthService {
+        SystemHealthService::with_sources(units, crashes)
+    }
+
+    fn sana_units() -> Arc<dyn FailedUnitsSource> {
+        Arc::new(FakeUnits(vec![]))
+    }
+
+    fn sana_crashes() -> Arc<dyn CrashSource> {
+        Arc::new(FakeCrashes {
+            crashes: vec![],
+            llamadas: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn mensaje(error: zbus::fdo::Error) -> String {
+        match error {
+            zbus::fdo::Error::Failed(texto) => texto,
+            otro => panic!("se esperaba Failed, llegó {otro:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_units_propaga_el_error_de_la_fuente_con_su_mensaje() {
+        let service = con(Arc::new(UnitsRota), sana_crashes());
+        let error = service.failed_units().await.unwrap_err();
+        assert_eq!(mensaje(error), "systemd no responde");
+    }
+
+    #[tokio::test]
+    async fn recent_crashes_propaga_el_error_de_la_fuente_con_su_mensaje() {
+        let service = con(sana_units(), Arc::new(CrashesRota));
+        let error = service.recent_crashes(10).await.unwrap_err();
+        assert_eq!(mensaje(error), "journalctl falló");
+    }
+
+    #[tokio::test]
+    async fn summary_falla_si_fallan_las_unidades_en_vez_de_dar_cero_cero() {
+        let service = con(Arc::new(UnitsRota), sana_crashes());
+        let error = service.summary().await.unwrap_err();
+        assert_eq!(mensaje(error), "systemd no responde");
+    }
+
+    #[tokio::test]
+    async fn summary_falla_si_fallan_los_crashes_en_vez_de_dar_cero_cero() {
+        let service = con(sana_units(), Arc::new(CrashesRota));
+        let error = service.summary().await.unwrap_err();
+        assert_eq!(mensaje(error), "journalctl falló");
+    }
+
+    #[tokio::test]
+    async fn failed_units_da_error_si_la_tarea_entra_en_panico() {
+        let service = con(Arc::new(UnitsPanico), sana_crashes());
+        let texto = mensaje(service.failed_units().await.unwrap_err());
+        assert!(texto.contains("la tarea de lectura no terminó"), "{texto}");
+    }
+
+    #[tokio::test]
+    async fn recent_crashes_da_error_si_la_tarea_entra_en_panico() {
+        let service = con(sana_units(), Arc::new(CrashesPanico));
+        let texto = mensaje(service.recent_crashes(5).await.unwrap_err());
+        assert!(texto.contains("la tarea de lectura no terminó"), "{texto}");
+    }
+
+    #[tokio::test]
+    async fn summary_da_error_si_la_tarea_entra_en_panico() {
+        let service = con(Arc::new(UnitsPanico), sana_crashes());
+        let texto = mensaje(service.summary().await.unwrap_err());
+        assert!(texto.contains("la tarea de lectura no terminó"), "{texto}");
+    }
 }

@@ -274,4 +274,33 @@ mod tests {
     fn una_entrada_vacia_no_da_crashes() {
         assert!(parse_crashes("").is_empty());
     }
+
+    #[test]
+    fn los_argumentos_filtran_por_message_id_y_por_exe_de_systemd_coredump() {
+        let args = journalctl_args(25);
+        assert!(args.contains(&"MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1".to_owned()));
+        assert!(args.contains(&"_EXE=/usr/lib/systemd/systemd-coredump".to_owned()));
+    }
+
+    #[test]
+    fn los_argumentos_piden_json_sin_pager_del_mas_nuevo_y_con_el_tope() {
+        let args = journalctl_args(25);
+        for esperado in ["--output=json", "--no-pager", "--reverse", "--lines=25"] {
+            assert!(
+                args.contains(&esperado.to_owned()),
+                "falta {esperado}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn el_tope_de_lineas_sigue_al_max_pedido() {
+        assert!(journalctl_args(3).contains(&"--lines=3".to_owned()));
+        assert!(journalctl_args(500).contains(&"--lines=500".to_owned()));
+    }
+
+    #[test]
+    fn sin_pedir_crashes_no_se_corre_journalctl_ni_falla() {
+        assert_eq!(JournalCrashSource.recent_crashes(0).unwrap(), Vec::new());
+    }
 }
