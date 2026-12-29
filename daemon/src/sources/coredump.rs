@@ -9,41 +9,71 @@ use serde_json::Value;
 
 use vasak_system_protocol::Crash;
 
-use super::CrashSource;
+use super::{CrashSource, SourceError};
 
 /// `MESSAGE_ID` con el que `systemd-coredump` marca cada coredump en el journal.
 const COREDUMP_MESSAGE_ID: &str = "fc2e22bc6ee647b6b90729ab34a250b1";
+
+/// Ruta del ejecutable de `systemd-coredump`, que journald graba en `_EXE` de
+/// cada registro de coredump desde las credenciales del proceso escritor: un
+/// proceso común no la puede falsear. `MESSAGE_ID`, en cambio, cualquiera lo
+/// puede escribir, así que por sí solo no prueba que el registro sea un coredump
+/// real. Por eso se filtra también por `_EXE`, y no por `_UID`: `_UID` lleva el
+/// uid del proceso que crasheó, no el 0 del escritor, así que no sirve de prueba.
+const COREDUMP_EXE: &str = "/usr/lib/systemd/systemd-coredump";
 
 /// Fuente real: lee los coredumps del journal del sistema.
 pub struct JournalCrashSource;
 
 impl CrashSource for JournalCrashSource {
-    fn recent_crashes(&self, max: u32) -> Vec<Crash> {
+    fn recent_crashes(&self, max: u32) -> Result<Vec<Crash>, SourceError> {
         if max == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         match run_journalctl(max) {
-            Ok(output) => parse_crashes(&output),
+            Ok(output) => Ok(parse_crashes(&output)),
             Err(error) => {
                 eprintln!("vasak-system-health: no se pudieron leer los coredumps: {error}");
-                Vec::new()
+                Err(error)
             }
         }
     }
 }
 
-/// Corre `journalctl` filtrando por el `MESSAGE_ID` de los coredumps y pide los
-/// `max` más recientes, el más nuevo primero, en JSON (una línea por registro).
-fn run_journalctl(max: u32) -> std::io::Result<String> {
+/// Los argumentos de `journalctl`: los `max` registros más recientes, el más
+/// nuevo primero, en JSON (una línea por registro), filtrados por el
+/// `MESSAGE_ID` del coredump **y** por `_EXE` de `systemd-coredump` (journalctl
+/// AND-ea los matches de campos distintos). Está separado para poder probar que
+/// arma los dos matches sin correr el proceso.
+pub(crate) fn journalctl_args(max: u32) -> Vec<String> {
+    vec![
+        "--output=json".to_owned(),
+        "--no-pager".to_owned(),
+        "--reverse".to_owned(),
+        format!("--lines={max}"),
+        format!("MESSAGE_ID={COREDUMP_MESSAGE_ID}"),
+        format!("_EXE={COREDUMP_EXE}"),
+    ]
+}
+
+/// Corre `journalctl` con [`journalctl_args`]. Si el proceso no termina con
+/// éxito, devuelve el error con el código de salida y el `stderr` capturado, en
+/// vez de tragar la falla como una salida vacía.
+fn run_journalctl(max: u32) -> Result<String, SourceError> {
     let output = Command::new("journalctl")
-        .arg("--output=json")
-        .arg("--no-pager")
-        .arg("--reverse")
-        .arg(format!("--lines={max}"))
-        .arg(format!("MESSAGE_ID={COREDUMP_MESSAGE_ID}"))
+        .args(journalctl_args(max))
         .output()?;
     if !output.status.success() {
-        return Ok(String::new());
+        let codigo = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "desconocido (terminado por señal)".to_owned());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SourceError::new(format!(
+            "journalctl salió con código {codigo}: {}",
+            stderr.trim()
+        )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

@@ -18,7 +18,21 @@ use zbus::interface;
 
 use vasak_system_protocol::{Crash, FailedUnit};
 
-use crate::sources::{CrashSource, FailedUnitsSource, JournalCrashSource, SystemdUnitsSource};
+use crate::sources::{
+    CrashSource, FailedUnitsSource, JournalCrashSource, SourceError, SystemdUnitsSource,
+};
+
+/// Una falla de lectura de una fuente ([`SourceError`]) como error de D-Bus: el
+/// cliente ve un error explícito, no una lista vacía que simula salud.
+fn source_error(error: SourceError) -> zbus::fdo::Error {
+    zbus::fdo::Error::Failed(error.to_string())
+}
+
+/// Una falla de `spawn_blocking` (la tarea entró en pánico o fue cancelada) como
+/// error de D-Bus, nunca un default silencioso.
+fn join_error(error: tokio::task::JoinError) -> zbus::fdo::Error {
+    zbus::fdo::Error::Failed(format!("la tarea de lectura no terminó: {error}"))
+}
 
 /// Cuántos crashes se cuentan para el resumen barato. Es un tope fijo: `Summary`
 /// sólo da un número para un indicador, no la lista, así que no hace falta
@@ -52,32 +66,36 @@ impl Default for SystemHealthService {
 #[interface(name = "ar.net.vasak.os.SystemHealth")]
 impl SystemHealthService {
     /// Las unidades del sistema que están en estado fallido.
-    async fn failed_units(&self) -> Vec<FailedUnit> {
+    async fn failed_units(&self) -> zbus::fdo::Result<Vec<FailedUnit>> {
         let units = Arc::clone(&self.units);
         tokio::task::spawn_blocking(move || units.failed_units())
             .await
-            .unwrap_or_default()
+            .map_err(join_error)?
+            .map_err(source_error)
     }
 
     /// Los crashes más recientes, a lo sumo `max`.
-    async fn recent_crashes(&self, max: u32) -> Vec<Crash> {
+    async fn recent_crashes(&self, max: u32) -> zbus::fdo::Result<Vec<Crash>> {
         let crashes = Arc::clone(&self.crashes);
         tokio::task::spawn_blocking(move || crashes.recent_crashes(max))
             .await
-            .unwrap_or_default()
+            .map_err(join_error)?
+            .map_err(source_error)
     }
 
-    /// Un resumen barato: `(unidades fallidas, crashes recientes)`.
-    async fn summary(&self) -> (u32, u32) {
+    /// Un resumen barato: `(unidades fallidas, crashes recientes)`. Si cualquiera
+    /// de las dos fuentes falla, devuelve el error en vez de `(0, 0)`.
+    async fn summary(&self) -> zbus::fdo::Result<(u32, u32)> {
         let units = Arc::clone(&self.units);
         let crashes = Arc::clone(&self.crashes);
         tokio::task::spawn_blocking(move || {
-            let failed = units.failed_units().len() as u32;
-            let recent = crashes.recent_crashes(RECENT_CRASHES_FOR_SUMMARY).len() as u32;
-            (failed, recent)
+            let failed = units.failed_units()?.len() as u32;
+            let recent = crashes.recent_crashes(RECENT_CRASHES_FOR_SUMMARY)?.len() as u32;
+            Ok::<_, SourceError>((failed, recent))
         })
         .await
-        .unwrap_or((0, 0))
+        .map_err(join_error)?
+        .map_err(source_error)
     }
 }
 
@@ -89,8 +107,8 @@ mod tests {
     struct FakeUnits(Vec<FailedUnit>);
 
     impl FailedUnitsSource for FakeUnits {
-        fn failed_units(&self) -> Vec<FailedUnit> {
-            self.0.clone()
+        fn failed_units(&self) -> Result<Vec<FailedUnit>, SourceError> {
+            Ok(self.0.clone())
         }
     }
 
@@ -101,9 +119,9 @@ mod tests {
     }
 
     impl CrashSource for FakeCrashes {
-        fn recent_crashes(&self, max: u32) -> Vec<Crash> {
+        fn recent_crashes(&self, max: u32) -> Result<Vec<Crash>, SourceError> {
             self.llamadas.lock().unwrap().push(max);
-            self.crashes.clone()
+            Ok(self.crashes.clone())
         }
     }
 
@@ -142,14 +160,14 @@ mod tests {
     async fn failed_units_devuelve_lo_que_da_la_fuente() {
         let esperadas = vec![unidad("a.service"), unidad("b.timer")];
         let (service, _) = servicio(esperadas.clone(), vec![]);
-        assert_eq!(service.failed_units().await, esperadas);
+        assert_eq!(service.failed_units().await.unwrap(), esperadas);
     }
 
     #[tokio::test]
     async fn recent_crashes_pasa_el_max_tal_cual_y_devuelve_el_resultado() {
         let esperados = vec![crash(2), crash(1)];
         let (service, fake) = servicio(vec![], esperados.clone());
-        assert_eq!(service.recent_crashes(7).await, esperados);
+        assert_eq!(service.recent_crashes(7).await.unwrap(), esperados);
         assert_eq!(*fake.llamadas.lock().unwrap(), vec![7]);
     }
 
@@ -163,19 +181,19 @@ mod tests {
             ],
             vec![crash(1), crash(2)],
         );
-        assert_eq!(service.summary().await, (3, 2));
+        assert_eq!(service.summary().await.unwrap(), (3, 2));
     }
 
     #[tokio::test]
     async fn summary_sin_nada_es_cero_cero() {
         let (service, _) = servicio(vec![], vec![]);
-        assert_eq!(service.summary().await, (0, 0));
+        assert_eq!(service.summary().await.unwrap(), (0, 0));
     }
 
     #[tokio::test]
     async fn summary_pide_a_la_fuente_de_crashes_el_tope_de_50() {
         let (service, fake) = servicio(vec![], vec![crash(1)]);
-        service.summary().await;
+        service.summary().await.unwrap();
         assert_eq!(*fake.llamadas.lock().unwrap(), vec![50]);
     }
 }

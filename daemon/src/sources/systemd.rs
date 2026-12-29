@@ -9,7 +9,7 @@ use zbus::zvariant::OwnedObjectPath;
 
 use vasak_system_protocol::FailedUnit;
 
-use super::FailedUnitsSource;
+use super::{FailedUnitsSource, SourceError};
 
 /// Una fila de `ListUnitsByPatterns`, tal como la devuelve systemd: el tipo
 /// D-Bus es `(ssssssouso)`.
@@ -45,16 +45,11 @@ trait Manager {
 pub struct SystemdUnitsSource;
 
 impl FailedUnitsSource for SystemdUnitsSource {
-    fn failed_units(&self) -> Vec<FailedUnit> {
-        match collect_failed_units() {
-            Ok(units) => units,
-            Err(error) => {
-                eprintln!(
-                    "vasak-system-health: no se pudieron leer las unidades fallidas: {error}"
-                );
-                Vec::new()
-            }
-        }
+    fn failed_units(&self) -> Result<Vec<FailedUnit>, SourceError> {
+        collect_failed_units().map_err(|error| {
+            eprintln!("vasak-system-health: no se pudieron leer las unidades fallidas: {error}");
+            SourceError::from(error)
+        })
     }
 }
 

@@ -9,14 +9,50 @@ pub(crate) mod systemd;
 pub use coredump::JournalCrashSource;
 pub use systemd::SystemdUnitsSource;
 
+use std::error::Error;
+use std::fmt;
+
 use vasak_system_protocol::{Crash, FailedUnit};
+
+/// Error de una fuente de datos: la lectura (D-Bus, journal, subprocess) falló,
+/// y eso no se puede confundir con un sistema sano. El servicio lo propaga como
+/// error de D-Bus en vez de responder con una lista vacía.
+#[derive(Debug)]
+pub struct SourceError(String);
+
+impl SourceError {
+    /// Arma el error con un mensaje descriptivo.
+    pub fn new(mensaje: impl Into<String>) -> Self {
+        Self(mensaje.into())
+    }
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for SourceError {}
+
+impl From<zbus::Error> for SourceError {
+    fn from(error: zbus::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl From<std::io::Error> for SourceError {
+    fn from(error: std::io::Error) -> Self {
+        Self(error.to_string())
+    }
+}
 
 /// De dónde salen las unidades fallidas del sistema.
 pub trait FailedUnitsSource: Send + Sync {
-    fn failed_units(&self) -> Vec<FailedUnit>;
+    fn failed_units(&self) -> Result<Vec<FailedUnit>, SourceError>;
 }
 
 /// De dónde salen los crashes recientes (coredumps del journal).
 pub trait CrashSource: Send + Sync {
-    fn recent_crashes(&self, max: u32) -> Vec<Crash>;
+    fn recent_crashes(&self, max: u32) -> Result<Vec<Crash>, SourceError>;
 }
