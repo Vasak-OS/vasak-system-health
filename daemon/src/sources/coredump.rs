@@ -116,12 +116,15 @@ pub(crate) fn run_with_deadline(
             Some(status) => break status,
             None => {
                 if inicio.elapsed() >= deadline {
-                    // Se colgó: matar, recoger y juntar los hilos, que terminan
-                    // solos al cerrarse los pipes.
+                    // Se colgó: matar y recoger el hijo, y devolver sin esperar
+                    // la salida. No juntamos los hilos de drenado: si el hijo
+                    // dejó un nieto (p.ej. una shell que forkea el comando) que
+                    // hereda el pipe, `read_to_end` no vuelve hasta que ese nieto
+                    // muera, y juntarlos colgaría el timeout. Los hilos terminan
+                    // solos cuando el pipe se cierra; en el timeout su salida se
+                    // descarta.
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
                     return Err(SourceError::new(format!(
                         "journalctl no respondió en {}s",
                         deadline.as_secs()
