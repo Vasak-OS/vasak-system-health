@@ -1,0 +1,51 @@
+[Unit]
+Description=Servicio de salud del sistema de VasakOS (unidades fallidas y crashes)
+Documentation=https://github.com/Vasak-OS/vasak-system-health
+# Lee del manager de sistema; que éste esté listo antes de arrancar.
+After=dbus.service systemd-journald.service
+Wants=dbus.service
+
+[Service]
+# `dbus`: systemd da el servicio por arrancado recién cuando aparece el nombre en
+# el bus; encaja con la activación por D-Bus de `system-services/`.
+Type=dbus
+BusName=ar.net.vasak.os.SystemHealth
+ExecStart=/usr/bin/vasak-system-health
+Restart=on-failure
+RestartSec=3
+
+# El servicio sólo lee: consulta org.freedesktop.systemd1 por el bus de sistema y
+# los coredumps del journal, y responde por D-Bus. No escribe nada en disco, no
+# necesita red ni dispositivos ni capacidades, así que se le saca todo lo demás.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+# No necesita la carpeta personal: lo que mide es de la máquina, no de un usuario.
+ProtectHome=yes
+# `strict`: todo el árbol de archivos queda de sólo lectura. El servicio no
+# persiste nada; el journal (/var/log/journal, /run/log/journal) se lee igual.
+ProtectSystem=strict
+# Habla con el bus de sistema por su socket de AF_UNIX, y nada más: sin red.
+RestrictAddressFamilies=AF_UNIX
+# Leer el journal (coredumps) necesita pertenecer al grupo que lo puede leer.
+SupplementaryGroups=systemd-journal
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# El servicio no genera código en memoria ni lanza nada que lo haga.
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

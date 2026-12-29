@@ -1,0 +1,20 @@
+[package]
+name = "vasak-system-daemon"
+description = "Servicio de salud del sistema de VasakOS: unidades fallidas y crashes"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vasak-system-health"
+path = "src/main.rs"
+
+[dependencies]
+vasak-system-protocol.workspace = true
+serde.workspace = true
+zbus.workspace = true
+tokio.workspace = true
+# `chrono` está declarado en [workspace.dependencies] y entra acá en PR #1, que es
+# cuando se usa para formatear los timestamps de los coredumps. Declararlo ya sin
+# usarlo rompe el build con un warning de dependencia sin uso.

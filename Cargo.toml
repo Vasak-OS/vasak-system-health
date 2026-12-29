@@ -1,0 +1,26 @@
+# El demonio y el protocolo van separados para que el escritorio, Monitor y la
+# pantalla de Configuración —que viven en otros repositorios— puedan depender del
+# contrato sin arrastrar nada de lo que el servicio necesita para su trabajo.
+[workspace]
+resolver = "2"
+members = ["protocol", "daemon"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Vasak Group", "Joaquin (Pato) Decima"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Vasak-OS/vasak-system-health"
+
+[workspace.dependencies]
+vasak-system-protocol = { path = "protocol" }
+serde = { version = "1", features = ["derive"] }
+# El rasgo `tokio` hace que zbus corra los métodos de la interfaz sobre el
+# runtime de Tokio. Sin él se ejecutan sobre el ejecutor propio de zbus, donde
+# cualquier cosa de `tokio::time` entra en pánico con «there is no reactor
+# running».
+zbus = { version = "5", features = ["tokio"] }
+tokio = { version = "1", features = ["full"] }
+# `chrono` (con el rasgo `serde`) entra en PR #1, que es cuando se usa para
+# formatear los timestamps de los coredumps. El toolchain avisa de una dependencia
+# del workspace sin uso, así que se agrega recién cuando algún miembro la consuma.

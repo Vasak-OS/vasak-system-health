@@ -1,0 +1,11 @@
+[D-BUS Service]
+# Activación por el bus de **sistema** (va a /usr/share/dbus-1/system-services/):
+# deja que el bus arranque el servicio la primera vez que alguien consulta la
+# salud del sistema, si no está corriendo ya.
+Name=ar.net.vasak.os.SystemHealth
+Exec=/usr/bin/vasak-system-health
+# La unidad gobierna el usuario real y el hardening; este `User` es el que el bus
+# usaría si lanzara el binario directamente. Convención de los servicios de
+# sistema: root.
+User=root
+SystemdService=vasak-system-health.service
