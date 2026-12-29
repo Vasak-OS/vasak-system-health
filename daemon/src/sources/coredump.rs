@@ -273,6 +273,49 @@ mod tests {
     }
 
     #[test]
+    fn con_solo_campos_del_escritor_la_unidad_queda_vacia() {
+        // Sin `COREDUMP_*`, los campos del colector no deben colarse como si
+        // fueran la unidad del proceso caído.
+        let record = registro(json!({
+            "_SYSTEMD_UNIT": "systemd-coredump@7.service",
+            "_COMM": "systemd-coredump",
+        }));
+        assert_eq!(parse_crash(&record).unwrap().unit_or_comm, "");
+    }
+
+    #[test]
+    fn run_with_deadline_devuelve_el_stdout_si_termina_a_tiempo() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf hola"]);
+        let salida = run_with_deadline(cmd, Duration::from_secs(10)).unwrap();
+        assert!(salida.contains("hola"), "salida: {salida:?}");
+    }
+
+    #[test]
+    fn run_with_deadline_corta_un_proceso_colgado_sin_esperarlo() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 5"]);
+        let inicio = Instant::now();
+        let error = run_with_deadline(cmd, Duration::from_millis(200)).unwrap_err();
+        let transcurrido = inicio.elapsed();
+        assert!(error.to_string().contains("no respondió"), "error: {error}");
+        assert!(
+            transcurrido < Duration::from_secs(2),
+            "esperó {transcurrido:?}: no acotó la espera"
+        );
+    }
+
+    #[test]
+    fn run_with_deadline_conserva_codigo_y_stderr_de_una_salida_no_cero() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo ups 1>&2; exit 3"]);
+        let error = run_with_deadline(cmd, Duration::from_secs(10)).unwrap_err();
+        let mensaje = error.to_string();
+        assert!(mensaje.contains('3'), "error: {mensaje}");
+        assert!(mensaje.contains("ups"), "error: {mensaje}");
+    }
+
+    #[test]
     fn coredump_unit_gana_sobre_todo() {
         let record = registro(json!({
             "_COMM": "c1",
