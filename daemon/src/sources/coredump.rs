@@ -89,3 +89,159 @@ pub(crate) fn parse_crash(record: &Value) -> Option<Crash> {
 fn field<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
     record.get(key)?.as_str()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn registro(extra: Value) -> Value {
+        let mut base = json!({ "__REALTIME_TIMESTAMP": "1700000000123456" });
+        for (clave, valor) in extra.as_object().unwrap() {
+            base[clave] = valor.clone();
+        }
+        base
+    }
+
+    #[test]
+    fn un_registro_completo_se_mapea_con_todos_sus_campos() {
+        let record = registro(json!({
+            "COREDUMP_UNIT": "app.service",
+            "COREDUMP_SIGNAL_NAME": "SIGSEGV",
+            "COREDUMP_EXE": "/usr/bin/app",
+        }));
+        assert_eq!(
+            parse_crash(&record),
+            Some(Crash {
+                realtime_us: 1_700_000_000_123_456,
+                unit_or_comm: "app.service".to_owned(),
+                signal: "SIGSEGV".to_owned(),
+                exe: "/usr/bin/app".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn sin_timestamp_no_hay_crash() {
+        let record = json!({ "COREDUMP_UNIT": "app.service" });
+        assert_eq!(parse_crash(&record), None);
+    }
+
+    #[test]
+    fn un_timestamp_no_numerico_no_hay_crash() {
+        let record = json!({ "__REALTIME_TIMESTAMP": "ayer" });
+        assert_eq!(parse_crash(&record), None);
+    }
+
+    #[test]
+    fn con_solo_comm_la_unidad_es_el_comm() {
+        let record = registro(json!({ "_COMM": "solo" }));
+        assert_eq!(parse_crash(&record).unwrap().unit_or_comm, "solo");
+    }
+
+    #[test]
+    fn coredump_comm_gana_sobre_comm() {
+        let record = registro(json!({ "_COMM": "viejo", "COREDUMP_COMM": "nuevo" }));
+        assert_eq!(parse_crash(&record).unwrap().unit_or_comm, "nuevo");
+    }
+
+    #[test]
+    fn systemd_unit_gana_sobre_los_comm() {
+        let record = registro(json!({
+            "_COMM": "c1",
+            "COREDUMP_COMM": "c2",
+            "_SYSTEMD_UNIT": "u.service",
+        }));
+        assert_eq!(parse_crash(&record).unwrap().unit_or_comm, "u.service");
+    }
+
+    #[test]
+    fn coredump_unit_gana_sobre_todo() {
+        let record = registro(json!({
+            "_COMM": "c1",
+            "COREDUMP_COMM": "c2",
+            "_SYSTEMD_UNIT": "otra.service",
+            "COREDUMP_UNIT": "primera.service",
+        }));
+        assert_eq!(
+            parse_crash(&record).unwrap().unit_or_comm,
+            "primera.service"
+        );
+    }
+
+    #[test]
+    fn sin_ningun_identificador_la_unidad_queda_vacia() {
+        let record = registro(json!({}));
+        assert_eq!(parse_crash(&record).unwrap().unit_or_comm, "");
+    }
+
+    #[test]
+    fn senal_y_exe_ausentes_quedan_vacios() {
+        let crash = parse_crash(&registro(json!({ "_COMM": "x" }))).unwrap();
+        assert_eq!(crash.signal, "");
+        assert_eq!(crash.exe, "");
+    }
+
+    #[test]
+    fn un_campo_binario_se_trata_como_ausente() {
+        // El journal serializa los campos no-UTF8 como arreglo de bytes.
+        let record = registro(json!({
+            "COREDUMP_UNIT": [97, 98, 99],
+            "COREDUMP_SIGNAL_NAME": [1, 2],
+            "COREDUMP_EXE": [3],
+            "_COMM": "respaldo",
+        }));
+        let crash = parse_crash(&record).unwrap();
+        assert_eq!(crash.unit_or_comm, "respaldo");
+        assert_eq!(crash.signal, "");
+        assert_eq!(crash.exe, "");
+    }
+
+    #[test]
+    fn varias_lineas_dan_varios_crashes_en_orden() {
+        let entrada = concat!(
+            r#"{"__REALTIME_TIMESTAMP":"300","_COMM":"c"}"#,
+            "\n",
+            r#"{"__REALTIME_TIMESTAMP":"200","_COMM":"b"}"#,
+            "\n",
+            r#"{"__REALTIME_TIMESTAMP":"100","_COMM":"a"}"#,
+            "\n",
+        );
+        let crashes = parse_crashes(entrada);
+        let nombres: Vec<_> = crashes.iter().map(|c| c.unit_or_comm.as_str()).collect();
+        assert_eq!(nombres, ["c", "b", "a"]);
+        assert_eq!(crashes[0].realtime_us, 300);
+    }
+
+    #[test]
+    fn las_lineas_que_no_son_json_se_descartan() {
+        let entrada = concat!(
+            "-- No entries --\n",
+            r#"{"__REALTIME_TIMESTAMP":"1","_COMM":"a"}"#,
+            "\n",
+            "basura {\n",
+            r#"{"__REALTIME_TIMESTAMP":"2","_COMM":"b"}"#,
+        );
+        let crashes = parse_crashes(entrada);
+        assert_eq!(crashes.len(), 2);
+        assert_eq!(crashes[0].unit_or_comm, "a");
+        assert_eq!(crashes[1].unit_or_comm, "b");
+    }
+
+    #[test]
+    fn una_linea_json_sin_timestamp_se_descarta() {
+        let entrada = concat!(
+            r#"{"_COMM":"sin-tiempo"}"#,
+            "\n",
+            r#"{"__REALTIME_TIMESTAMP":"5","_COMM":"ok"}"#,
+        );
+        let crashes = parse_crashes(entrada);
+        assert_eq!(crashes.len(), 1);
+        assert_eq!(crashes[0].unit_or_comm, "ok");
+    }
+
+    #[test]
+    fn una_entrada_vacia_no_da_crashes() {
+        assert!(parse_crashes("").is_empty());
+    }
+}

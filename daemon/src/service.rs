@@ -80,3 +80,102 @@ impl SystemHealthService {
         .unwrap_or((0, 0))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct FakeUnits(Vec<FailedUnit>);
+
+    impl FailedUnitsSource for FakeUnits {
+        fn failed_units(&self) -> Vec<FailedUnit> {
+            self.0.clone()
+        }
+    }
+
+    /// Devuelve los crashes de siempre y registra con qué `max` lo llamaron.
+    struct FakeCrashes {
+        crashes: Vec<Crash>,
+        llamadas: Mutex<Vec<u32>>,
+    }
+
+    impl CrashSource for FakeCrashes {
+        fn recent_crashes(&self, max: u32) -> Vec<Crash> {
+            self.llamadas.lock().unwrap().push(max);
+            self.crashes.clone()
+        }
+    }
+
+    fn unidad(nombre: &str) -> FailedUnit {
+        FailedUnit {
+            unit: nombre.to_owned(),
+            active_state: "failed".to_owned(),
+            sub_state: "failed".to_owned(),
+            result: "exit-code".to_owned(),
+            del_usuario: false,
+        }
+    }
+
+    fn crash(n: u64) -> Crash {
+        Crash {
+            realtime_us: n,
+            unit_or_comm: format!("app{n}"),
+            signal: "SIGSEGV".to_owned(),
+            exe: "/usr/bin/app".to_owned(),
+        }
+    }
+
+    fn servicio(
+        units: Vec<FailedUnit>,
+        crashes: Vec<Crash>,
+    ) -> (SystemHealthService, Arc<FakeCrashes>) {
+        let fake = Arc::new(FakeCrashes {
+            crashes,
+            llamadas: Mutex::new(Vec::new()),
+        });
+        let service = SystemHealthService::with_sources(Arc::new(FakeUnits(units)), fake.clone());
+        (service, fake)
+    }
+
+    #[tokio::test]
+    async fn failed_units_devuelve_lo_que_da_la_fuente() {
+        let esperadas = vec![unidad("a.service"), unidad("b.timer")];
+        let (service, _) = servicio(esperadas.clone(), vec![]);
+        assert_eq!(service.failed_units().await, esperadas);
+    }
+
+    #[tokio::test]
+    async fn recent_crashes_pasa_el_max_tal_cual_y_devuelve_el_resultado() {
+        let esperados = vec![crash(2), crash(1)];
+        let (service, fake) = servicio(vec![], esperados.clone());
+        assert_eq!(service.recent_crashes(7).await, esperados);
+        assert_eq!(*fake.llamadas.lock().unwrap(), vec![7]);
+    }
+
+    #[tokio::test]
+    async fn summary_cuenta_unidades_y_crashes() {
+        let (service, _) = servicio(
+            vec![
+                unidad("a.service"),
+                unidad("b.service"),
+                unidad("c.service"),
+            ],
+            vec![crash(1), crash(2)],
+        );
+        assert_eq!(service.summary().await, (3, 2));
+    }
+
+    #[tokio::test]
+    async fn summary_sin_nada_es_cero_cero() {
+        let (service, _) = servicio(vec![], vec![]);
+        assert_eq!(service.summary().await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn summary_pide_a_la_fuente_de_crashes_el_tope_de_50() {
+        let (service, fake) = servicio(vec![], vec![crash(1)]);
+        service.summary().await;
+        assert_eq!(*fake.llamadas.lock().unwrap(), vec![50]);
+    }
+}

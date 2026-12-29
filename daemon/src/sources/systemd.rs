@@ -129,3 +129,68 @@ pub(crate) fn map_failed_unit(
         del_usuario: false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cada_tipo_de_unidad_con_result_usa_su_interfaz() {
+        let casos = [
+            ("a.service", "org.freedesktop.systemd1.Service"),
+            ("a.socket", "org.freedesktop.systemd1.Socket"),
+            ("a.mount", "org.freedesktop.systemd1.Mount"),
+            ("a.swap", "org.freedesktop.systemd1.Swap"),
+            ("a.automount", "org.freedesktop.systemd1.Automount"),
+            ("a.timer", "org.freedesktop.systemd1.Timer"),
+            ("a.path", "org.freedesktop.systemd1.Path"),
+            ("a.scope", "org.freedesktop.systemd1.Scope"),
+        ];
+        for (unit, interfaz) in casos {
+            assert_eq!(result_interface(unit), Some(interfaz), "unidad {unit}");
+        }
+    }
+
+    #[test]
+    fn los_tipos_sin_result_no_tienen_interfaz() {
+        for unit in ["user.slice", "multi-user.target", "dev-sda.device"] {
+            assert_eq!(result_interface(unit), None, "unidad {unit}");
+        }
+    }
+
+    #[test]
+    fn un_nombre_sin_punto_no_tiene_interfaz() {
+        assert_eq!(result_interface("sinextension"), None);
+    }
+
+    #[test]
+    fn el_sufijo_se_toma_del_ultimo_punto() {
+        assert_eq!(
+            result_interface("dev-disk-by.service.mount"),
+            Some("org.freedesktop.systemd1.Mount")
+        );
+    }
+
+    #[test]
+    fn map_failed_unit_copia_los_cuatro_campos_y_no_es_del_usuario() {
+        let unit = map_failed_unit("nginx.service", "failed", "failed", "exit-code");
+        assert_eq!(
+            unit,
+            FailedUnit {
+                unit: "nginx.service".to_owned(),
+                active_state: "failed".to_owned(),
+                sub_state: "failed".to_owned(),
+                result: "exit-code".to_owned(),
+                del_usuario: false,
+            }
+        );
+    }
+
+    #[test]
+    fn map_failed_unit_no_mezcla_estado_activo_y_subestado() {
+        let unit = map_failed_unit("u.timer", "activo", "sub", "res");
+        assert_eq!(unit.active_state, "activo");
+        assert_eq!(unit.sub_state, "sub");
+        assert_eq!(unit.result, "res");
+    }
+}
