@@ -3,7 +3,10 @@
 //! así el binario no enlaza libsystemd ni agranda su `NEEDED`. El glue corre el
 //! proceso; el parseo de un registro JSON a `Crash` es una función libre y pura.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -56,26 +59,106 @@ pub(crate) fn journalctl_args(max: u32) -> Vec<String> {
     ]
 }
 
-/// Corre `journalctl` con [`journalctl_args`]. Si el proceso no termina con
-/// éxito, devuelve el error con el código de salida y el `stderr` capturado, en
-/// vez de tragar la falla como una salida vacía.
+/// Tiempo máximo que esperamos a `journalctl`. Es una lectura local del journal,
+/// que normalmente responde en decenas de milisegundos; 10s es un margen amplio
+/// para un sistema cargado y, a la vez, un tope que evita dejar un hilo del pool
+/// de bloqueo retenido para siempre si el proceso se cuelga.
+const DEADLINE_JOURNALCTL: Duration = Duration::from_secs(10);
+
+/// Cada cuánto se revisa si el hijo ya terminó mientras se espera el deadline.
+const INTERVALO_SONDEO: Duration = Duration::from_millis(20);
+
+/// Corre `journalctl` con [`journalctl_args`], acotado por [`DEADLINE_JOURNALCTL`].
 fn run_journalctl(max: u32) -> Result<String, SourceError> {
-    let output = Command::new("journalctl")
-        .args(journalctl_args(max))
-        .output()?;
-    if !output.status.success() {
-        let codigo = output
-            .status
+    let mut cmd = Command::new("journalctl");
+    cmd.args(journalctl_args(max));
+    run_with_deadline(cmd, DEADLINE_JOURNALCTL)
+}
+
+/// Corre un comando acotado por un deadline y devuelve su `stdout`.
+///
+/// Usa `spawn` en vez de `output()` para no quedar colgado si el proceso no
+/// vuelve: `stdout` y `stderr` se drenan en hilos propios —si no, un pipe lleno
+/// bloquea al hijo al escribir y nunca termina— y se sondea el fin del hijo
+/// hasta el deadline. Si vence, se lo mata (`kill`) y se lo recoge (`wait`) para
+/// no dejar un zombie, y se devuelve un error. Si termina con código no-cero, se
+/// devuelve el error con el código y el `stderr` capturado, como antes.
+pub(crate) fn run_with_deadline(
+    mut cmd: Command,
+    deadline: Duration,
+) -> Result<String, SourceError> {
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+
+    // Drenar los dos pipes en paralelo desde que arranca el hijo, para que
+    // ninguno se llene y lo trabe.
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| SourceError::new("journalctl no expuso su stdout"))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| SourceError::new("journalctl no expuso su stderr"))?;
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stdout_pipe.read_to_end(&mut buf).map(|_| buf)
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr_pipe.read_to_end(&mut buf).map(|_| buf)
+    });
+
+    let inicio = Instant::now();
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if inicio.elapsed() >= deadline {
+                    // Se colgó: matar, recoger y juntar los hilos, que terminan
+                    // solos al cerrarse los pipes.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(SourceError::new(format!(
+                        "journalctl no respondió en {}s",
+                        deadline.as_secs()
+                    )));
+                }
+                thread::sleep(INTERVALO_SONDEO);
+            }
+        }
+    };
+
+    let stdout = join_pipe(stdout_handle)?;
+    let stderr = join_pipe(stderr_handle)?;
+
+    if !status.success() {
+        let codigo = status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "desconocido (terminado por señal)".to_owned());
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&stderr);
         return Err(SourceError::new(format!(
             "journalctl salió con código {codigo}: {}",
             stderr.trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+/// Junta el hilo que drena un pipe y devuelve lo leído, convirtiendo tanto el
+/// error de lectura como el pánico del hilo en un [`SourceError`].
+fn join_pipe(handle: thread::JoinHandle<std::io::Result<Vec<u8>>>) -> Result<Vec<u8>, SourceError> {
+    match handle.join() {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(SourceError::from(error)),
+        Err(_) => Err(SourceError::new(
+            "falló el hilo que drenaba un pipe de journalctl",
+        )),
+    }
 }
 
 /// Parsea la salida de `journalctl -o json` (una línea = un registro) a una lista
@@ -95,11 +178,13 @@ pub(crate) fn parse_crashes(json_lines: &str) -> Vec<Crash> {
 pub(crate) fn parse_crash(record: &Value) -> Option<Crash> {
     let realtime_us = field(record, "__REALTIME_TIMESTAMP")?.parse::<u64>().ok()?;
     // La unidad a la que systemd atribuye el crash; si no hay, el `COMM` del
-    // proceso, como dice el protocolo.
+    // proceso crasheado, como dice el protocolo. Sólo se miran los campos
+    // `COREDUMP_*`, que describen al proceso que crasheó. Los campos del escritor
+    // (`_SYSTEMD_UNIT`, `_COMM`) no se usan: con el filtro `_EXE` de
+    // `systemd-coredump`, apuntan siempre al colector (`systemd-coredump@N.service`
+    // / `systemd-coredump`), no al proceso caído.
     let unit_or_comm = field(record, "COREDUMP_UNIT")
-        .or_else(|| field(record, "_SYSTEMD_UNIT"))
         .or_else(|| field(record, "COREDUMP_COMM"))
-        .or_else(|| field(record, "_COMM"))
         .unwrap_or_default()
         .to_owned();
     let signal = field(record, "COREDUMP_SIGNAL_NAME")
@@ -164,8 +249,8 @@ mod tests {
     }
 
     #[test]
-    fn con_solo_comm_la_unidad_es_el_comm() {
-        let record = registro(json!({ "_COMM": "solo" }));
+    fn con_solo_coredump_comm_la_unidad_es_el_comm() {
+        let record = registro(json!({ "COREDUMP_COMM": "solo" }));
         assert_eq!(parse_crash(&record).unwrap().unit_or_comm, "solo");
     }
 
@@ -176,13 +261,15 @@ mod tests {
     }
 
     #[test]
-    fn systemd_unit_gana_sobre_los_comm() {
+    fn los_campos_del_escritor_se_ignoran() {
+        // `_SYSTEMD_UNIT` y `_COMM` son del colector `systemd-coredump`, no del
+        // proceso caído: aunque estén, la unidad sale de `COREDUMP_COMM`.
         let record = registro(json!({
-            "_COMM": "c1",
+            "_COMM": "systemd-coredump",
+            "_SYSTEMD_UNIT": "systemd-coredump@3.service",
             "COREDUMP_COMM": "c2",
-            "_SYSTEMD_UNIT": "u.service",
         }));
-        assert_eq!(parse_crash(&record).unwrap().unit_or_comm, "u.service");
+        assert_eq!(parse_crash(&record).unwrap().unit_or_comm, "c2");
     }
 
     #[test]
@@ -207,7 +294,7 @@ mod tests {
 
     #[test]
     fn senal_y_exe_ausentes_quedan_vacios() {
-        let crash = parse_crash(&registro(json!({ "_COMM": "x" }))).unwrap();
+        let crash = parse_crash(&registro(json!({ "COREDUMP_COMM": "x" }))).unwrap();
         assert_eq!(crash.signal, "");
         assert_eq!(crash.exe, "");
     }
@@ -219,7 +306,7 @@ mod tests {
             "COREDUMP_UNIT": [97, 98, 99],
             "COREDUMP_SIGNAL_NAME": [1, 2],
             "COREDUMP_EXE": [3],
-            "_COMM": "respaldo",
+            "COREDUMP_COMM": "respaldo",
         }));
         let crash = parse_crash(&record).unwrap();
         assert_eq!(crash.unit_or_comm, "respaldo");
@@ -230,11 +317,11 @@ mod tests {
     #[test]
     fn varias_lineas_dan_varios_crashes_en_orden() {
         let entrada = concat!(
-            r#"{"__REALTIME_TIMESTAMP":"300","_COMM":"c"}"#,
+            r#"{"__REALTIME_TIMESTAMP":"300","COREDUMP_COMM":"c"}"#,
             "\n",
-            r#"{"__REALTIME_TIMESTAMP":"200","_COMM":"b"}"#,
+            r#"{"__REALTIME_TIMESTAMP":"200","COREDUMP_COMM":"b"}"#,
             "\n",
-            r#"{"__REALTIME_TIMESTAMP":"100","_COMM":"a"}"#,
+            r#"{"__REALTIME_TIMESTAMP":"100","COREDUMP_COMM":"a"}"#,
             "\n",
         );
         let crashes = parse_crashes(entrada);
@@ -247,10 +334,10 @@ mod tests {
     fn las_lineas_que_no_son_json_se_descartan() {
         let entrada = concat!(
             "-- No entries --\n",
-            r#"{"__REALTIME_TIMESTAMP":"1","_COMM":"a"}"#,
+            r#"{"__REALTIME_TIMESTAMP":"1","COREDUMP_COMM":"a"}"#,
             "\n",
             "basura {\n",
-            r#"{"__REALTIME_TIMESTAMP":"2","_COMM":"b"}"#,
+            r#"{"__REALTIME_TIMESTAMP":"2","COREDUMP_COMM":"b"}"#,
         );
         let crashes = parse_crashes(entrada);
         assert_eq!(crashes.len(), 2);
@@ -261,9 +348,9 @@ mod tests {
     #[test]
     fn una_linea_json_sin_timestamp_se_descarta() {
         let entrada = concat!(
-            r#"{"_COMM":"sin-tiempo"}"#,
+            r#"{"COREDUMP_COMM":"sin-tiempo"}"#,
             "\n",
-            r#"{"__REALTIME_TIMESTAMP":"5","_COMM":"ok"}"#,
+            r#"{"__REALTIME_TIMESTAMP":"5","COREDUMP_COMM":"ok"}"#,
         );
         let crashes = parse_crashes(entrada);
         assert_eq!(crashes.len(), 1);
