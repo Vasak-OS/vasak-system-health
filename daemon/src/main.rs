@@ -13,10 +13,12 @@
 //! servicio sin ventana es el error ya documentado para otros demonios del
 //! sistema.
 //!
-//! Esqueleto: arranca, pide el nombre en el bus de sistema y sirve la interfaz
-//! devolviendo resultados vacíos. La lógica real de lectura llega como PR #1.
+//! Arranca, pide el nombre en el bus de sistema y sirve la interfaz, que lee las
+//! unidades fallidas de systemd y los coredumps del journal a través de sus
+//! fuentes (módulo `sources`).
 
 mod service;
+mod sources;
 
 use tokio::signal::unix::{signal, SignalKind};
 use zbus::connection;
@@ -33,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // así que esto no afecta a `cargo build`/`test`.
     let _connection = connection::Builder::system()?
         .name(SERVICE_NAME)?
-        .serve_at(PATH, SystemHealthService)?
+        .serve_at(PATH, SystemHealthService::new())?
         .build()
         .await?;
     println!("servicio en {SERVICE_NAME} (bus de sistema)");

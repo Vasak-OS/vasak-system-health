@@ -15,6 +15,4 @@ vasak-system-protocol.workspace = true
 serde.workspace = true
 zbus.workspace = true
 tokio.workspace = true
-# `chrono` está declarado en [workspace.dependencies] y entra acá en PR #1, que es
-# cuando se usa para formatear los timestamps de los coredumps. Declararlo ya sin
-# usarlo rompe el build con un warning de dependencia sin uso.
+serde_json.workspace = true
